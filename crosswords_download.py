@@ -1,503 +1,413 @@
-from typing import BinaryIO, Optional
+#!/usr/bin/env python3
+"""Download NYT crossword puzzles and solutions from the Seattle Times.
+
+The Seattle Times runs the NYT crossword 5 weeks behind and keeps the last
+7 days online. Each run downloads every puzzle from those 7 days that falls on
+one of your chosen weekdays and isn't saved yet, so a computer that slept
+through its scheduled run catches up next time.
+"""
 
 import argparse
 import logging
 import os
-import platform
-import requests
 import sys
 import time
+from datetime import date, datetime
+from typing import List, Optional
+from urllib.parse import urljoin, urlparse
 
-from datetime import datetime
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaInMemoryUpload
+import requests
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
-from webdriver_manager.chrome import ChromeDriverManager
 
+import crosswords_config as cfg
 
-# Configure logging
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    format="%(asctime)s - %(levelname)s - %(message)s",
     handlers=[logging.StreamHandler()],
 )
 logger = logging.getLogger("nyt_crosswords")
 
+# Print-dialog radio values on the site
+PUZZLE, SOLUTION = "Puzzle", "Solution"
+PRINT_OPTION = {PUZZLE: "1", SOLUTION: "4"}  # 4 = "Solution without clues"
+
+
+def file_name(puzzle_date: date, kind: str) -> str:
+    """e.g. '12-17-26-THU Puzzle.pdf' (crosswords_sync.py relies on this format)."""
+    day = cfg.DAYS[puzzle_date.weekday()]
+    return f"{puzzle_date.strftime('%m-%d-%y')}-{day} {kind}.pdf"
+
 
 class NYTCrosswords:
-    """Class for downloading NYT Crossword puzzles and solutions from Seattle Times."""
+    """Drives the Seattle Times crossword page in Chrome to fetch PDFs."""
 
-    # Seattle Times website hosting NYT crosswords
     URL = "https://nytsyn.pzzl.com/cwd_seattle/"
-
-    # Wait configuration
-    DEFAULT_WAIT_TIME = 5
-    DEFAULT_POLL_FREQ = 0.1
+    ALLOWED_PDF_HOSTS = {"nytsyn.pzzl.com"}
+    MAX_PDF_BYTES = 20 * 1024 * 1024
     MAX_RETRIES = 3
 
-    def __init__(
-        self,
-        options: Options,
-        wait_time: int = DEFAULT_WAIT_TIME,
-        poll_freq: float = DEFAULT_POLL_FREQ,
-    ):
-        """
-        Initialize the NYTCrosswords downloader.
-
-        Args:
-            options: Chrome WebDriver options
-            wait_time: Maximum wait time in seconds for WebDriver waits
-            poll_freq: Polling frequency in seconds for WebDriver waits
-        """
-        # Set up Chrome driver
-        if os.path.exists("./chromedriver-linux64"):
-            self.service = Service(
-                executable_path="/usr/local/bin/chromedriver"
-            )
-        else:
-            self.service = Service(ChromeDriverManager().install())
-
+    def __init__(self, headless: bool = True, wait_time: float = 15):
+        options = Options()
+        if headless:
+            options.add_argument("--headless")
+        options.add_argument("--window-size=1920,1080")
+        if os.getenv("CHROME_BIN"):
+            options.binary_location = os.environ["CHROME_BIN"]
+        # The Chrome sandbox can't start inside an unprivileged container; only
+        # disable it there, never on a normal desktop.
+        if os.getenv("RUNNING_IN_CONTAINER") == "1":
+            options.add_argument("--no-sandbox")
+            options.add_argument("--disable-dev-shm-usage")
         self.options = options
         self.wait_time = wait_time
-        self.poll_freq = poll_freq
-        self.puzzle_data = None
-        self.solution_data = None
-        self.puzzle_url = None
-        self.solution_url = None
+        # Selenium >= 4.6 finds or downloads a matching chromedriver itself.
+        # In the container, CHROMEDRIVER points at the distro driver.
+        driver_path = os.getenv("CHROMEDRIVER")
+        self.service = Service(executable_path=driver_path) if driver_path else Service()
+        self.driver = None
 
-    def download_puzzle(self) -> bool:
-        """
-        Download the crossword puzzle.
+    def __enter__(self):
+        self.driver = webdriver.Chrome(service=self.service, options=self.options)
+        return self
 
-        Returns:
-            bool: True if successful, False otherwise
-        """
-        return self._download_content(is_solution=False)
+    def __exit__(self, *exc):
+        if self.driver:
+            self.driver.quit()
 
-    def download_solution(self) -> bool:
-        """
-        Download the crossword solution.
+    def _wait(self) -> WebDriverWait:
+        return WebDriverWait(self.driver, self.wait_time, poll_frequency=0.1)
 
-        Returns:
-            bool: True if successful, False otherwise
-        """
-        return self._download_content(is_solution=True)
+    def available_dates(self) -> List[date]:
+        """Dates listed in the page's puzzle picker (newest and ~6 days back)."""
+        self.driver.get(self.URL)
+        toggle = self._wait().until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, ".xwordjs-puzzle-list"))
+        )
+        toggle.click()
+        items = self._wait().until(
+            lambda d: toggle.find_elements(
+                By.XPATH, "../*[contains(@class,'dropdown-menu')]//a"
+            )
+        )
+        dates = {self._parse_date(i.get_attribute("textContent")) for i in items}
+        dates.discard(None)
+        if not dates:
+            raise RuntimeError("Could not read any dates from the puzzle picker")
+        return sorted(dates)
 
-    def _download_content(self, is_solution: bool = False) -> bool:
-        """
-        Common method to download either puzzle or solution.
+    @staticmethod
+    def _parse_date(text: str) -> Optional[date]:
+        try:
+            return datetime.strptime(text.strip(), "%m/%d/%y").date()
+        except (ValueError, AttributeError):
+            return None
 
-        Args:
-            is_solution: Whether to download the solution (True) or puzzle (False)
-
-        Returns:
-            bool: True if successful, False otherwise
-        """
-        action_type = "solution" if is_solution else "puzzle"
-        logger.info(f"Downloading crossword {action_type}...")
-
+    def fetch(self, puzzle_date: date, kind: str) -> bytes:
+        """Download one PDF, retrying a few times."""
+        name = file_name(puzzle_date, kind)
         for attempt in range(1, self.MAX_RETRIES + 1):
             try:
-                # Start a Browser Session
-                driver = webdriver.Chrome(
-                    service=self.service, options=self.options
-                )
-                driver.get(self.URL)
-
-                # Click the print button
-                print_icon = WebDriverWait(
-                    driver, self.wait_time, poll_frequency=self.poll_freq
-                ).until(
-                    EC.presence_of_element_located((
-                        By.CSS_SELECTOR,
-                        ".fa-print",
-                    ))
-                )
-
-                print_button = print_icon.find_element(
-                    By.XPATH, "./ancestor::button"
-                )
-                print_button.click()
-
-                # If downloading solution, select the appropriate option
-                if is_solution:
-                    try:
-                        # Wait for the solution option to be present
-                        solution_label = WebDriverWait(
-                            driver, self.wait_time
-                        ).until(
-                            EC.presence_of_element_located((
-                                By.XPATH,
-                                "//label[contains(text(), 'Solution without clues')]",
-                            ))
-                        )
-
-                        # Find and click the checkbox/radio if not already selected
-                        solution_checkbox = solution_label.find_element(
-                            By.XPATH,
-                            "..//input[@type='checkbox' or @type='radio']",
-                        )
-
-                        if not solution_checkbox.is_selected():
-                            solution_checkbox.click()
-                            # Small delay to ensure UI updates
-                            time.sleep(0.5)
-                    except Exception as e:
-                        logger.error(f"Failed to select solution option: {e}")
-                        driver.quit()
-                        continue
-
-                # Click the final print button
-                print_btn = WebDriverWait(
-                    driver, self.wait_time, poll_frequency=self.poll_freq
-                ).until(
-                    EC.presence_of_element_located((
-                        By.CSS_SELECTOR,
-                        ".btn-primary",
-                    ))
-                )
-                print_btn.click()
-
-                # Wait for new window/tab to open with the PDF
-                WebDriverWait(driver, self.wait_time).until(
-                    EC.url_changes(self.URL)
-                )
-
-                if len(driver.window_handles) > 1:
-                    # Switch to the new window
-                    driver.switch_to.window(driver.window_handles[-1])
-                    current_url = driver.current_url
-
-                    # Store URL for debugging
-                    if is_solution:
-                        self.solution_url = current_url
-                    else:
-                        self.puzzle_url = current_url
-
-                    # Fetch the data
-                    content_data = self.fetch_data(current_url)
-
-                    # Store the data
-                    if is_solution:
-                        self.solution_data = content_data
-                    else:
-                        self.puzzle_data = content_data
-
-                    driver.quit()
-                    return True
-                else:
-                    logger.warning(f"No new window opened on attempt {attempt}")
-                    driver.quit()
-
+                return self._fetch_once(puzzle_date, kind)
             except Exception as e:
-                logger.error(
-                    f"Error downloading {action_type} (attempt {attempt}/{self.MAX_RETRIES}): {e}"
+                detail = str(e).strip().splitlines()[0] if str(e).strip() else ""
+                logger.warning(
+                    f"{name}: attempt {attempt}/{self.MAX_RETRIES} failed: "
+                    f"{type(e).__name__} {detail}"
                 )
-                if "driver" in locals():
-                    driver.quit()
+                time.sleep(2 * attempt)
+        raise RuntimeError(f"Gave up on {name}")
 
-        logger.error(
-            f"Failed to download {action_type} after {self.MAX_RETRIES} attempts"
+    def _fetch_once(self, puzzle_date: date, kind: str) -> bytes:
+        driver = self.driver
+        main_window = driver.current_window_handle
+        # Load the puzzle for this date directly (the site routes on #/s/YYMMDD)
+        driver.get("about:blank")
+        driver.get(f"{self.URL}#/s/{puzzle_date.strftime('%y%m%d')}")
+        wait = self._wait()
+        wait.until(
+            lambda d: self._parse_date(
+                d.find_element(By.CSS_SELECTOR, ".xwordjs-puzzle-list").text
+            )
+            == puzzle_date
         )
-        return False
+
+        # Capture the PDF URL instead of letting Chrome open it in a new tab
+        driver.execute_script(
+            "window.__pdfUrl = null;"
+            "window.open = function(u) { window.__pdfUrl = String(u); return null; };"
+        )
+        wait.until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, ".xwordjs-print-button"))
+        ).click()
+        option = wait.until(
+            EC.element_to_be_clickable((
+                By.CSS_SELECTOR,
+                ".xwordjs-print-menu input[name='print']"
+                f"[value='{PRINT_OPTION[kind]}']",
+            ))
+        )
+        if not option.is_selected():
+            option.click()
+        wait.until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, ".modal-footer .btn"))
+        ).click()
+
+        def pdf_url(d):
+            url = d.execute_script("return window.__pdfUrl;")
+            if url:
+                return url
+            # Fallback if the site ever opens the PDF in a real new tab
+            others = [h for h in d.window_handles if h != main_window]
+            if others:
+                d.switch_to.window(others[-1])
+                url = d.current_url
+                d.close()
+                d.switch_to.window(main_window)
+                return url if url not in ("", "about:blank") else None
+            return None
+
+        url = urljoin(self.URL, wait.until(pdf_url))
+        return self.download_pdf(url)
+
+    @classmethod
+    def download_pdf(cls, url: str) -> bytes:
+        """Fetch a PDF from the puzzle host only, with a size cap and type check."""
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname not in cls.ALLOWED_PDF_HOSTS:
+            raise ValueError(f"Refusing to fetch unexpected URL: {url}")
+        with requests.get(
+            url, timeout=30, stream=True, allow_redirects=False
+        ) as response:
+            response.raise_for_status()
+            chunks, size = [], 0
+            for chunk in response.iter_content(64 * 1024):
+                size += len(chunk)
+                if size > cls.MAX_PDF_BYTES:
+                    raise ValueError(f"Response from {url} exceeds size limit")
+                chunks.append(chunk)
+        data = b"".join(chunks)
+        if not data.startswith(b"%PDF"):
+            raise ValueError(f"Response from {url} is not a PDF")
+        return data
+
+
+class LocalFolder:
+    def __init__(self, path: str):
+        self.path = os.path.abspath(os.path.expanduser(path))
+
+    def __str__(self):
+        return self.path
+
+    def has(self, name: str) -> bool:
+        return os.path.isfile(os.path.join(self.path, name))
+
+    def save(self, name: str, data: bytes) -> None:
+        os.makedirs(self.path, exist_ok=True)
+        final = os.path.join(self.path, name)
+        tmp = final + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, final)  # never leave a half-written PDF behind
+        logger.info(f"Saved {final}")
+
+
+class DriveFolder:
+    def __init__(self, service_account_file: str, folder_id: str):
+        from google.oauth2 import service_account
+        from googleapiclient.discovery import build
+
+        credentials = service_account.Credentials.from_service_account_file(
+            os.path.expanduser(service_account_file),
+            # drive.file: only files this service account creates
+            scopes=["https://www.googleapis.com/auth/drive.file"],
+        )
+        self.service = build(
+            "drive", "v3", credentials=credentials, cache_discovery=False
+        )
+        self.folder_id = folder_id
+        self._existing: Optional[set] = None
+
+    def __str__(self):
+        return f"Google Drive folder {self.folder_id}"
 
     @staticmethod
-    def fetch_data(url: str) -> bytes:
-        """
-        Fetch content from the given URL and return the binary data.
+    def _quote(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("'", "\\'")
 
-        Args:
-            url: URL to fetch data from
+    def has(self, name: str) -> bool:
+        if self._existing is None:
+            self._existing, token = set(), None
+            query = f"'{self._quote(self.folder_id)}' in parents and trashed=false"
+            while True:
+                result = (
+                    self.service.files()
+                    .list(
+                        q=query,
+                        fields="nextPageToken, files(name)",
+                        pageSize=1000,
+                        pageToken=token,
+                    )
+                    .execute()
+                )
+                self._existing.update(f["name"] for f in result.get("files", []))
+                token = result.get("nextPageToken")
+                if not token:
+                    break
+        return name in self._existing
 
-        Returns:
-            The binary content
+    def save(self, name: str, data: bytes) -> None:
+        from googleapiclient.http import MediaInMemoryUpload
 
-        Raises:
-            requests.RequestException: If the request fails
-        """
-        try:
-            response = requests.get(url, timeout=30)
-            response.raise_for_status()  # Raise an exception for HTTP errors
-            return response.content
-        except requests.RequestException as e:
-            logger.error(f"Failed to fetch data from {url}: {e}")
-            raise
-
-    @staticmethod
-    def write_data_to_file(data: bytes, file_path: str) -> bool:
-        """
-        Write binary data to file.
-
-        Args:
-            data: The binary data to write
-            file_path: The full path to the file to write
-
-        Returns:
-            bool: True if successful, False otherwise
-        """
-        try:
-            # Ensure the directory exists
-            os.makedirs(
-                os.path.dirname(os.path.abspath(file_path)), exist_ok=True
+        media = MediaInMemoryUpload(data, mimetype="application/pdf", resumable=True)
+        created = (
+            self.service.files()
+            .create(
+                body={"name": name, "parents": [self.folder_id]},
+                media_body=media,
+                fields="id",
             )
-
-            with open(file_path, "wb") as f:
-                f.write(data)
-            logger.info(f"Successfully wrote data to {file_path}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to write data to {file_path}: {e}")
-            return False
-
-
-def get_icloud_path() -> str:
-    """
-    Determine the base path for iCloud Drive based on the operating system.
-
-    Returns:
-        The path to iCloud Drive
-
-    Raises:
-        NotImplementedError: If the operating system is not supported
-    """
-    system = platform.system()
-
-    if system == "Darwin":  # macOS
-        icloud_path = os.path.expanduser(
-            "~/Library/Mobile Documents/com~apple~CloudDocs/"
-        )
-    elif system == "Windows":
-        icloud_path = os.path.expanduser("~/iCloudDrive/")
-    else:
-        raise NotImplementedError(f"Unsupported operating system: {system}")
-
-    if not os.path.exists(icloud_path):
-        logger.warning(f"iCloud path not found at {icloud_path}")
-
-    return icloud_path
-
-
-def upload_to_drive(
-    service,
-    filename: str,
-    folder_id: str,
-    data: bytes,
-    mime_type: str = "application/pdf",
-) -> Optional[str]:
-    """
-    Upload data to Google Drive.
-
-    Args:
-        service: Google Drive service instance
-        filename: Name of the file to create
-        folder_id: ID of the folder where the file should be created
-        data: Binary data to upload
-        mime_type: MIME type of the file
-
-    Returns:
-        The ID of the created file, or None if the file already exists or upload fails
-    """
-    try:
-        # Check if file already exists in the specified folder
-        query = (
-            f"name='{filename}' and '{folder_id}' in parents and trashed=false"
-        )
-        results = (
-            service.files()
-            .list(q=query, spaces="drive", fields="files(id, name)")
             .execute()
         )
-
-        existing_files = results.get("files", [])
-
-        if existing_files:
-            logger.info(
-                f"File '{filename}' already exists in Google Drive, skipping upload"
-            )
-            return existing_files[0].get("id")
-
-        # Upload new file
-        file_metadata = {"name": filename, "parents": [folder_id]}
-        media = MediaInMemoryUpload(data, mimetype=mime_type, resumable=True)
-
-        file = (
-            service.files()
-            .create(body=file_metadata, media_body=media, fields="id")
-            .execute()
-        )
-
-        file_id = file.get("id")
-        logger.info(
-            f"Successfully uploaded '{filename}' to Google Drive with ID: {file_id}"
-        )
-        return file_id
-
-    except Exception as e:
-        logger.error(f"Failed to upload '{filename}' to Google Drive: {e}")
-        return None
+        self._existing.add(name)
+        logger.info(f"Uploaded {name} to Google Drive (id {created.get('id')})")
 
 
-def main():
-    """Main function to parse arguments and run the program."""
-
-    # Set up argument parser
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Download NYT Crossword puzzles and solutions from Seattle Times."
+        description="Download NYT crossword puzzles and solutions from the Seattle Times.",
+        epilog="Settings saved with --choose-days or the scheduler live in "
+        f"{cfg.config_path()}; command-line options override them.",
     )
-
+    parser.add_argument("--save_dir", help="Folder to save PDFs in (default: ./download)")
     parser.add_argument(
-        "--save_dir",
-        type=str,
-        default="./download",
-        help="Directory to save downloaded puzzles and solutions",
+        "--days",
+        help="Days to download, e.g. 'mon,wed,sun', 'weekdays', 'weekend' or 'all' "
+        "(default: your saved choice, else all)",
     )
-
     parser.add_argument(
-        "--google_service_account_file",
-        type=str,
-        help="Path to Google service account credentials JSON file",
+        "--choose-days",
+        action="store_true",
+        help="Open a Monday-Sunday checklist, save your choice and exit",
     )
-
     parser.add_argument(
-        "--google_folder_id",
-        type=str,
-        help="Google Drive folder ID to upload files to",
+        "--latest-only",
+        action="store_true",
+        help="Only look at the newest puzzle instead of the last 7 days",
     )
-
+    parser.add_argument(
+        "--google_service_account_file", help="Service account JSON for Drive upload"
+    )
+    parser.add_argument("--google_folder_id", help="Google Drive folder ID to upload to")
     parser.add_argument(
         "--headless",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=True,
-        help="Run Chrome in headless mode (default: True)",
+        help="Run Chrome without a window (default: on; --no-headless to watch)",
     )
-
     parser.add_argument(
         "--log_level",
-        type=str,
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
-        help="Set the logging level",
     )
+    return parser
 
-    # Parse arguments
-    args = parser.parse_args()
 
-    # Set logging level
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
     logger.setLevel(getattr(logging, args.log_level))
+    config = cfg.load_config()
 
-    # Check if Google Drive upload is requested but missing required args
-    if args.google_service_account_file and not args.google_folder_id:
-        logger.error(
-            "Google folder ID is required when using Google Drive upload"
+    if args.choose_days:
+        days = cfg.choose_days(config.get("days"))
+        if days is None:
+            print("Cancelled; nothing changed.")
+            return 1
+        path = cfg.save_config({"days": days})
+        print(f"Saved: {cfg.describe_days(days)} -> {path}")
+        return 0
+
+    # Resolve settings: command line > environment > config file > defaults
+    try:
+        days_text = args.days or os.getenv("NYT_CROSSWORDS_DAYS")
+        days = (
+            cfg.parse_days(days_text)
+            if days_text
+            else cfg.sort_days(config.get("days") or cfg.DAYS)
         )
-        sys.exit(1)
-    elif args.google_folder_id and not args.google_service_account_file:
+    except ValueError as e:
+        logger.error(str(e))
+        return 2
+    save_dir = args.save_dir or config.get("save_dir") or "./download"
+    sa_file = args.google_service_account_file or config.get("google_service_account_file")
+    folder_id = args.google_folder_id or config.get("google_folder_id")
+    if bool(sa_file) != bool(folder_id):
         logger.error(
-            "Google service account file is required when using Google Drive upload"
+            "Drive upload needs both --google_service_account_file and --google_folder_id"
         )
-        sys.exit(1)
+        return 2
 
-    # Set Options for WebDriver
-    options = Options()
-    options.add_argument("--incognito")
+    destinations = [LocalFolder(save_dir)]
+    if sa_file:
+        try:
+            destinations.append(DriveFolder(sa_file, folder_id))
+        except Exception as e:
+            logger.error(f"Could not set up Google Drive: {e}")
+            return 1
 
-    if args.headless:
-        options.add_argument("--headless")
-
-    options.add_argument("--disable-gpu")
-    options.add_argument("--no-sandbox")
-    options.add_argument("--start-maximized")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_experimental_option(
-        "prefs",
-        {
-            "download.default_directory": "/downloads",
-            "download.prompt_for_download": False,
-            "download.directory_upgrade": True,
-            "safebrowsing.enabled": True,
-        },
+    logger.info(
+        f"Downloading {cfg.describe_days(days)} -> {', '.join(map(str, destinations))}"
     )
 
-    # Initialize and run crossword downloader
-    xwords = NYTCrosswords(options=options)
-
-    # Download puzzle and solution
-    puzzle_success = xwords.download_puzzle()
-    solution_success = xwords.download_solution()
-
-    if not puzzle_success and not solution_success:
-        logger.error("Failed to download both puzzle and solution")
-        sys.exit(1)
-
-    # Generate filenames based on today's date
-    today = datetime.today()
-    today_fmt = today.strftime("%m-%d-%y")
-    day_of_week = today.strftime("%a").upper()
-
-    puzzle_file_name = f"{today_fmt}-{day_of_week} Puzzle.pdf"
-    solution_file_name = f"{today_fmt}-{day_of_week} Solution.pdf"
-
-    # Save files locally if requested
-    if args.save_dir:
-        if puzzle_success and xwords.puzzle_data:
-            puzzle_file_path = os.path.join(args.save_dir, puzzle_file_name)
-            NYTCrosswords.write_data_to_file(
-                xwords.puzzle_data, puzzle_file_path
-            )
-
-        if solution_success and xwords.solution_data:
-            solution_file_path = os.path.join(args.save_dir, solution_file_name)
-            NYTCrosswords.write_data_to_file(
-                xwords.solution_data, solution_file_path
-            )
-
-        # List saved files
-        if os.path.exists(args.save_dir):
-            logger.info(f"Files saved to {args.save_dir}:")
-            files = os.listdir(args.save_dir)
-            for file in files:
-                logger.info(f"  - {file}")
-
-    # Upload to Google Drive if credentials provided
-    if args.google_service_account_file and args.google_folder_id:
+    failures = 0
+    with NYTCrosswords(headless=args.headless) as site:
         try:
-            logger.info("Uploading files to Google Drive...")
-
-            # Set up Google Drive API
-            SCOPES = ["https://www.googleapis.com/auth/drive"]
-            credentials = service_account.Credentials.from_service_account_file(
-                args.google_service_account_file, scopes=SCOPES
-            )
-            service = build("drive", "v3", credentials=credentials)
-
-            # Upload files
-            if puzzle_success and xwords.puzzle_data:
-                upload_to_drive(
-                    service,
-                    puzzle_file_name,
-                    args.google_folder_id,
-                    xwords.puzzle_data,
-                )
-
-            if solution_success and xwords.solution_data:
-                upload_to_drive(
-                    service,
-                    solution_file_name,
-                    args.google_folder_id,
-                    xwords.solution_data,
-                )
-
+            dates = site.available_dates()
         except Exception as e:
-            logger.error(f"Failed to upload to Google Drive: {e}")
+            logger.error(f"Could not load the puzzle list (has the site changed?): {e}")
+            return 1
+        if args.latest_only:
+            dates = dates[-1:]
+        wanted = [d for d in dates if cfg.DAYS[d.weekday()] in days]
+        logger.info(
+            "On the site: "
+            + ", ".join(f"{d:%a %m/%d}" for d in dates)
+            + f" | matching your days: {len(wanted)}"
+        )
 
-    logger.info("Operation completed")
+        for puzzle_date in wanted:
+            for kind in (PUZZLE, SOLUTION):
+                name = file_name(puzzle_date, kind)
+                try:
+                    missing = [dest for dest in destinations if not dest.has(name)]
+                except Exception as e:
+                    logger.error(f"{name}: could not check destinations: {e}")
+                    failures += 1
+                    continue
+                if not missing:
+                    logger.info(f"{name}: already saved")
+                    continue
+                try:
+                    data = site.fetch(puzzle_date, kind)
+                except Exception as e:
+                    logger.error(str(e))
+                    failures += 1
+                    continue
+                for dest in missing:
+                    try:
+                        dest.save(name, data)
+                    except Exception as e:
+                        logger.error(f"{name}: could not save to {dest}: {e}")
+                        failures += 1
+
+    logger.info("Done" + (f" with {failures} error(s)" if failures else ""))
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

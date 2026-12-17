@@ -15,8 +15,8 @@ The PDFs are for personal use. Don't commit them to this repo or share them publ
 | | Runs when | You need |
 |---|---|---|
 | **[1. On a server](#1-on-a-server)** | Every day, even if your computer is off | A Google Drive folder (1a), or a Linux machine that's always on (1b) |
-| **[2. On your own computer, on a schedule](#2-on-your-own-computer-on-a-schedule)** | Every day, or as soon as your Mac or Linux PC wakes up | Python 3.9+ and Chrome |
-| **[3. Manually](#3-manually)** | Whenever you run the command | Python 3.9+ and Chrome |
+| **[2. On your own computer, on a schedule](#2-on-your-own-computer-on-a-schedule)** | Every day, or as soon as your Mac or Linux PC wakes up | [uv](https://docs.astral.sh/uv/) and Chrome |
+| **[3. Manually](#3-manually)** | Whenever you run the command | [uv](https://docs.astral.sh/uv/) and Chrome |
 
 Every option starts from your own copy of the code:
 
@@ -27,13 +27,20 @@ cd crossword
 
 (For 1a, **fork** the repo on GitHub instead, so the workflow runs in your account.)
 
+Options 2 and 3 use [uv](https://docs.astral.sh/uv/) to manage Python and dependencies. uv reads `pyproject.toml` and the exact versions in `uv.lock`, and downloads a suitable Python (3.10+) if you don't have one:
+
+```bash
+brew install uv                                    # macOS
+curl -LsSf https://astral.sh/uv/install.sh | sh    # macOS / Linux
+```
+
 ---
 
 ### Choosing days
 
 Every option uses the same day names:
 
-- Interactive checklist (options 2 and 3): `python3 crosswords_download.py --choose-days`
+- Interactive checklist (options 2 and 3): `uv run crosswords_download.py --choose-days`
 
   ```
   Which days' crosswords should be downloaded?
@@ -76,8 +83,9 @@ To copy one day's puzzles from Drive into iCloud on your Mac, use [`crosswords_s
 **Without Docker** (the same installer as option 2):
 
 ```bash
-sudo apt install python3-venv chromium     # or install Google Chrome
-python3 crosswords_schedule.py install --days sun --save-dir ~/crosswords
+sudo apt install chromium                    # or install Google Chrome
+curl -LsSf https://astral.sh/uv/install.sh | sh
+uv run crosswords_schedule.py install --days sun --save-dir ~/crosswords
 sudo loginctl enable-linger "$USER"          # keep running when you're logged out
 ```
 
@@ -106,15 +114,15 @@ docker run --rm -v ~/crosswords:/app/download -v ~/.config/nyt-crosswords/sa.jso
 
 ## 2. On your own computer, on a schedule
 
-One command sets everything up. [`crosswords_schedule.py`](crosswords_schedule.py) needs only Python's standard library.
+One command sets everything up with [`crosswords_schedule.py`](crosswords_schedule.py):
 
 ```bash
-python3 crosswords_schedule.py install
+uv run crosswords_schedule.py install
 ```
 
 It will:
 
-1. Create a virtualenv in `.venv/` and install the requirements.
+1. Run `uv sync` to create `.venv/` with the locked dependencies. Scheduled runs call `.venv/bin/python` directly, so uv doesn't have to be on the scheduler's PATH.
 2. Show the Monday–Sunday checklist and ask where to save PDFs.
 3. Register a daily job, at 09:00 by default (change it with `--time 07:30`):
    - **macOS:** a launchd agent (`~/Library/LaunchAgents/local.nyt-crosswords.plist`). If the Mac is **asleep** at that time, the job runs as soon as it wakes. If it was **shut down**, the next day's run catches up, because every run backfills 7 days.
@@ -123,11 +131,11 @@ It will:
 Managing it afterwards:
 
 ```bash
-python3 crosswords_schedule.py status       # installed? last result? your days
-python3 crosswords_schedule.py run-now      # run once right now (good first test)
-python3 crosswords_schedule.py logs         # recent output
-python3 crosswords_download.py --choose-days   # change days (no reinstall needed)
-python3 crosswords_schedule.py uninstall    # remove the schedule
+uv run crosswords_schedule.py status       # installed? last result? your days
+uv run crosswords_schedule.py run-now      # run once right now (good first test)
+uv run crosswords_schedule.py logs         # recent output
+uv run crosswords_download.py --choose-days   # change days (no reinstall needed)
+uv run crosswords_schedule.py uninstall    # remove the schedule
 ```
 
 Add `--dry-run` to `install` to see exactly what would be written without changing anything. If you move the repo folder, run `install` again.
@@ -141,13 +149,11 @@ Windows isn't automated yet. Use option 3 with Task Scheduler, and tick "Run tas
 ## 3. Manually
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-
-python3 crosswords_download.py --choose-days            # optional: pick your days once
-python3 crosswords_download.py --save_dir ~/crosswords  # download
+uv run crosswords_download.py --choose-days            # optional: pick your days once
+uv run crosswords_download.py --save_dir ~/crosswords  # download
 ```
+
+`uv run` creates `.venv/` from `uv.lock` the first time and reuses it after that.
 
 Useful options:
 
@@ -175,8 +181,17 @@ GOOGLE_FOLDER_ID=<drive folder id>
 ```
 
 ```bash
-python3 crosswords_sync.py --days sun --dry-run
+uv run crosswords_sync.py --days sun --dry-run
 ```
+
+## Updating dependencies
+
+```bash
+uv lock --upgrade   # move uv.lock to the newest allowed versions
+uv sync             # apply to .venv/
+```
+
+Commit the updated `uv.lock`. Docker and GitHub Actions install from it with `--frozen`, so every setup runs the same versions.
 
 ## Keeping credentials safe
 

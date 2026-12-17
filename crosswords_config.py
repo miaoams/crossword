@@ -4,7 +4,7 @@ Settings live in ~/.config/nyt-crosswords/config.json (override the location
 with NYT_CROSSWORDS_CONFIG). Both the downloader and the scheduler read it, so
 you can change your days later without reinstalling the schedule:
 
-    python3 crosswords_download.py --choose-days
+    uv run crosswords_download.py --choose-days
 """
 
 import json

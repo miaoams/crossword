@@ -1,0 +1,18 @@
+[project]
+name = "crossword"
+version = "0.2.0"
+description = "Download NYT crosswords (5 weeks delayed) from the Seattle Times: on a server, on a schedule, or manually."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "google-api-python-client>=2.204.1",
+    "google-auth>=2.63.7",
+    "python-dotenv>=1.2.4",
+    "requests>=2.34.2",
+    "selenium>=4.55.0",
+]
+
+[tool.uv]
+# A set of scripts, not an installable package
+package = false

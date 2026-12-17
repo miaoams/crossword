@@ -4,14 +4,16 @@
 Uses only the Python standard library, so you can run it before installing
 anything:
 
-    python3 crosswords_schedule.py install      # set everything up
-    python3 crosswords_schedule.py status       # is it installed? last run?
-    python3 crosswords_schedule.py run-now      # trigger a run immediately
-    python3 crosswords_schedule.py logs         # show recent output
-    python3 crosswords_schedule.py uninstall    # remove the schedule
+    uv run crosswords_schedule.py install      # set everything up
+    uv run crosswords_schedule.py status       # is it installed? last run?
+    uv run crosswords_schedule.py run-now      # trigger a run immediately
+    uv run crosswords_schedule.py logs         # show recent output
+    uv run crosswords_schedule.py uninstall    # remove the schedule
 
 What "install" does:
-  1. Creates a virtualenv in .venv/ next to this file and installs requirements.
+  1. Runs `uv sync` to create .venv/ from uv.lock (uv also fetches a suitable
+     Python if needed). Scheduled runs call .venv/bin/python directly, so uv
+     doesn't need to be on the scheduler's PATH.
   2. Asks which days to download (Monday-Sunday checklist) and where to save.
   3. Registers a daily job with the OS scheduler:
        macOS  -> launchd agent. If the Mac is asleep at the scheduled time, the
@@ -65,21 +67,27 @@ def say(msg=""):
 # --------------------------------------------------------------------------
 
 
+def find_uv() -> str:
+    uv = shutil.which("uv") or next(
+        (str(p) for p in (HOME / ".local/bin/uv", HOME / ".cargo/bin/uv",
+                          Path("/opt/homebrew/bin/uv"), Path("/usr/local/bin/uv"))
+         if p.exists()),
+        None,
+    )
+    if not uv:
+        sys.exit(
+            "uv is required: https://docs.astral.sh/uv/getting-started/installation/\n"
+            "  macOS:  brew install uv\n"
+            "  any OS: curl -LsSf https://astral.sh/uv/install.sh | sh"
+        )
+    return uv
+
+
 def ensure_venv() -> None:
-    if sys.version_info < (3, 9):
-        sys.exit("Python 3.9 or newer is required.")
+    say("Setting up the environment with uv ...")
+    subprocess.run([find_uv(), "sync", "--frozen", "--project", str(REPO)], check=True)
     if not VENV_PYTHON.exists():
-        say(f"Creating virtualenv in {VENV} ...")
-        subprocess.run([sys.executable, "-m", "venv", str(VENV)], check=True)
-    say("Installing requirements ...")
-    subprocess.run(
-        [str(VENV_PYTHON), "-m", "pip", "install", "-q", "--upgrade", "pip"],
-        check=True,
-    )
-    subprocess.run(
-        [str(VENV_PYTHON), "-m", "pip", "install", "-q", "-r", str(REPO / "requirements.txt")],
-        check=True,
-    )
+        sys.exit(f"uv sync finished but {VENV_PYTHON} is missing")
 
 
 def check_browser() -> None:
@@ -354,9 +362,9 @@ def cmd_install(args) -> None:
         "(or as soon as the computer is awake after that)")
     if not args.dry_run:
         say()
-        say("Change days any time:  python3 crosswords_download.py --choose-days")
-        say("Test it right now:     python3 crosswords_schedule.py run-now && "
-            "python3 crosswords_schedule.py logs")
+        say("Change days any time:  uv run crosswords_download.py --choose-days")
+        say("Test it right now:     uv run crosswords_schedule.py run-now && "
+            "uv run crosswords_schedule.py logs")
 
 
 def cmd_uninstall(args) -> None:
@@ -377,7 +385,7 @@ def cmd_status(args) -> None:
 def cmd_run_now(args) -> None:
     require_supported()
     (mac_run_now if SYSTEM == "Darwin" else linux_run_now)()
-    say("Started a run in the background. Check progress with: python3 crosswords_schedule.py logs")
+    say("Started a run in the background. Check progress with: uv run crosswords_schedule.py logs")
 
 
 def cmd_logs(args) -> None:

@@ -21,8 +21,8 @@ The PDFs are for personal use. Don't commit them to this repo or share them publ
 Every option starts from your own copy of the code:
 
 ```bash
-git clone https://github.com/miaoams/nyt-crosswords.git
-cd nyt-crosswords
+git clone https://github.com/miaoams/crossword.git
+cd crossword
 ```
 
 (For 1a, **fork** the repo on GitHub instead, so the workflow runs in your account.)

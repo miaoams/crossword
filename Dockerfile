@@ -1,11 +1,13 @@
 FROM python:3.13-slim
 
 # Debian's chromium + chromium-driver are built as a matched pair, so the
-# driver can never drift out of sync with the browser (the old setup pinned
-# chromedriver 131 against an unpinned google-chrome-stable).
+# driver can never drift out of sync with the browser.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends chromium chromium-driver ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# uv, pinned to a specific release
+COPY --from=ghcr.io/astral-sh/uv:0.12.0 /uv /usr/local/bin/uv
 
 ENV CHROMEDRIVER=/usr/bin/chromedriver \
     CHROME_BIN=/usr/bin/chromium \
@@ -13,12 +15,17 @@ ENV CHROMEDRIVER=/usr/bin/chromedriver \
     RUNNING_IN_CONTAINER=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    SE_OFFLINE=true
+    SE_OFFLINE=true \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    PATH="/app/.venv/bin:$PATH"
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install locked dependencies first so code changes don't bust this layer
+COPY pyproject.toml uv.lock .python-version ./
+RUN uv sync --frozen --no-cache
 
 COPY crosswords_download.py crosswords_config.py ./
 
@@ -26,4 +33,4 @@ COPY crosswords_download.py crosswords_config.py ./
 RUN useradd --create-home --uid 10001 app && mkdir -p /app/download && chown app /app/download
 USER app
 
-ENTRYPOINT ["python3", "crosswords_download.py", "--save_dir", "/app/download"]
+ENTRYPOINT ["python", "crosswords_download.py", "--save_dir", "/app/download"]

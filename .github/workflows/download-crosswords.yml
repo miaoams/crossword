@@ -35,12 +35,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: astral-sh/setup-uv@v6
         with:
-          python-version: "3.13"
-          cache: pip
+          enable-cache: true
 
-      - run: pip install -r requirements.txt
+      - run: uv sync --frozen
 
       - name: Download and upload to Google Drive
         env:
@@ -51,7 +50,7 @@ jobs:
           key="$RUNNER_TEMP/service-account.json"
           trap 'rm -f "$key"' EXIT
           (umask 077 && printf '%s' "$SERVICE_ACCOUNT_JSON" > "$key")
-          python crosswords_download.py \
+          uv run --frozen crosswords_download.py \
             --save_dir "$RUNNER_TEMP/download" \
             --google_service_account_file "$key" \
             --google_folder_id "$GOOGLE_FOLDER_ID"

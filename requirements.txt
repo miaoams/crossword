@@ -1,5 +1,0 @@
-google-api-python-client==2.204.1
-google-auth==2.63.7
-python-dotenv==1.2.4
-requests==2.34.2
-selenium==4.55.0

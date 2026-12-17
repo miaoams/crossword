@@ -55,13 +55,9 @@ logs/
 
 # Downloads
 download/
+downloads/
 tests/
 
-# Git
-.git/
-.gitattributes
-.gitignore
-.gitmodules
 
 # Local config
 config/
@@ -72,3 +68,11 @@ settings_local.py
 *.tmp
 *.bak
 *~
+
+# Credentials
+*service-account*.json
+*service_account*.json
+credentials*.json
+*.pem
+*.p12
+.venv/

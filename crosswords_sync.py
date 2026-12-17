@@ -14,6 +14,8 @@ from googleapiclient.http import MediaIoBaseDownload
 from googleapiclient.errors import HttpError
 from google.oauth2.service_account import Credentials
 
+import crosswords_config as cfg
+
 
 class CrosswordSyncer:
     """Handles syncing NYT crossword puzzles between Google Drive and iCloud."""
@@ -29,10 +31,11 @@ class CrosswordSyncer:
         r"^\d{2}-\d{2}-\d{2}-[A-Z]{3}\sSolution\.pdf$",
     )
 
-    def __init__(self, day_of_week: int = 6, dry_run: bool = False):
+    def __init__(self, days: Optional[List[str]] = None, dry_run: bool = False):
         """Initialize the CrosswordSyncer.
 
         Args:
+            days: e.g. ['SUN']; which weekdays' puzzles to sync
             dry_run: If True, no actual file operations are performed
         """
         # Load environment variables
@@ -48,7 +51,7 @@ class CrosswordSyncer:
         )
         self.folder_id = os.getenv("GOOGLE_FOLDER_ID", "")
         self.scopes = ["https://www.googleapis.com/auth/drive"]
-        self.day_of_week = day_of_week
+        self.days = cfg.sort_days(days or ["SUN"])
         self.dry_run = dry_run
 
         # Validate config
@@ -120,13 +123,27 @@ class CrosswordSyncer:
             A list of dictionaries containing file information
         """
         try:
-            query = f"'{self.folder_id}' in parents and trashed = false"
-            results = (
-                service.files()
-                .list(q=query, fields="files(id, name, modifiedTime)")
-                .execute()
-            )
-            return results.get("files", [])
+            folder = self.folder_id.replace("\\", "\\\\").replace("'", "\\'")
+            query = f"'{folder}' in parents and trashed = false"
+            files: List[Dict[str, str]] = []
+            page_token = None
+            # Paginate: a single list() call returns at most 100 files, so the
+            # folder silently stopped syncing once it grew past that.
+            while True:
+                results = (
+                    service.files()
+                    .list(
+                        q=query,
+                        fields="nextPageToken, files(id, name, modifiedTime)",
+                        pageSize=1000,
+                        pageToken=page_token,
+                    )
+                    .execute()
+                )
+                files.extend(results.get("files", []))
+                page_token = results.get("nextPageToken")
+                if not page_token:
+                    return files
         except HttpError as e:
             self.logger.error(
                 f"Error listing files in Google Drive folder: {e}"
@@ -244,17 +261,6 @@ class CrosswordSyncer:
 
         return False
 
-    def day_of_week_string_to_index(self, day_of_week):
-        return {
-            0: "MON",
-            1: "TUE",
-            2: "WED",
-            3: "THU",
-            4: "FRI",
-            5: "SAT",
-            6: "SUN",
-        }.get(day_of_week)
-
     def download_file(self, service: Any, file_id: str, filename: str) -> bool:
         """Download a file from Google Drive to the local directory.
 
@@ -266,6 +272,16 @@ class CrosswordSyncer:
         Returns:
             True if the download was successful, False otherwise
         """
+        # Drive filenames are untrusted: anyone with write access to the folder
+        # could name a file "../../.zshrc". Only accept a bare, expected name.
+        if (
+            Path(filename).name != filename
+            or filename.startswith(".")
+            or not filename.lower().endswith(".pdf")
+        ):
+            self.logger.error(f"Refusing unsafe filename from Drive: {filename!r}")
+            self.stats["errors"] += 1
+            return False
         dst = self.crosswords_dir / filename
 
         if self.dry_run:
@@ -290,7 +306,7 @@ class CrosswordSyncer:
             return False
 
     def process_drive_files(self, service: Any) -> None:
-        """Process files in Google Drive: rename old format files and download Sunday crosswords.
+        """Process files in Google Drive: rename old format files and download the chosen day's crosswords.
 
         Args:
             service: An authenticated Google Drive service object
@@ -325,25 +341,25 @@ class CrosswordSyncer:
             files_in_drive = self.list_files_in_drive_folder(service)
 
         # Second pass: download Sunday crosswords
-        self.logger.info("Checking for new Sunday crosswords to download...")
+        self.logger.info(
+            f"Checking for new crosswords ({cfg.describe_days(self.days)}) to download..."
+        )
         for drive_file in files_in_drive:
             drive_file_id = drive_file["id"]
             drive_filename = drive_file["name"]
 
-            if not drive_filename.startswith(
-                "%m"
-            ):  # >> Ignore files that start with %
-                day_of_week = self.day_of_week_string_to_index(self.day_of_week)
+            # Only consider files in the expected "MM-DD-YY-DAY Kind.pdf" format
+            if any(re.match(p, drive_filename) for p in self.SHORT_FORMAT_PATTERNS):
+                day_of_week = drive_filename[9:12]  # "MM-DD-YY-DAY ..."
 
-                # Check if this is a Sunday crossword
-                if f"-{day_of_week}" in drive_filename:
+                if day_of_week in self.days:
                     local_filename = drive_filename.replace(
                         f"-{day_of_week}", ""
                     )
 
                     if local_filename not in local_files:
                         self.logger.info(
-                            f"Downloading new Sunday crossword: {local_filename}"
+                            f"Downloading new {day_of_week} crossword: {local_filename}"
                         )
                         self.download_file(
                             service, drive_file_id, local_filename
@@ -393,11 +409,10 @@ def main():
         description="Sync NYT crosswords from Google Drive to iCloud"
     )
     parser.add_argument(
-        "--day_of_week",
+        "--days",
         "-d",
-        default=6,
-        action="store_true",
-        help="Sync crosswords from this day of the Week. Defaults to Sunday (6).",
+        help="Days to sync, e.g. 'sun' or 'mon,wed,sun' (default: your saved "
+        "choice from --choose-days, else Sunday)",
     )
     parser.add_argument(
         "--dry-run",
@@ -414,7 +429,11 @@ def main():
         logging.getLogger().setLevel(logging.DEBUG)
 
     print("\nNYT Crosswords | Syncing Files from Google Drive to iCloud\n")
-    syncer = CrosswordSyncer(day_of_week=args.day_of_week, dry_run=args.dry_run)
+    try:
+        days = cfg.parse_days(args.days) if args.days else cfg.load_config().get("days")
+    except ValueError as e:
+        parser.error(str(e))
+    syncer = CrosswordSyncer(days=days, dry_run=args.dry_run)
     syncer.sync()
 
 

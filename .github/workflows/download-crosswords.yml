@@ -1,0 +1,57 @@
+# Option 1a: let GitHub run the downloader every day and upload the PDFs to
+# your Google Drive. No server of your own needed.
+#
+# Setup (in your fork: Settings -> Secrets and variables -> Actions):
+#   Secrets:   GOOGLE_SERVICE_ACCOUNT_JSON  (paste the whole key file)
+#              GOOGLE_FOLDER_ID             (Drive folder shared with that service account)
+#   Variables: CROSSWORDS_ENABLED = true    (required; keeps upstream/unconfigured forks idle)
+#              CROSSWORD_DAYS     = e.g. "mon,sun" or "weekend" (optional; default all)
+# Then open the Actions tab and enable workflows (GitHub disables them in forks).
+#
+# PDFs only go to Drive. They are never committed or attached as artifacts,
+# since anyone can see those on a public repo.
+
+name: Download crosswords
+
+on:
+  schedule:
+    - cron: "17 13 * * *"   # daily at 13:17 UTC; any time works, each run backfills 7 days
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: download-crosswords
+  cancel-in-progress: false
+
+jobs:
+  download:
+    if: vars.CROSSWORDS_ENABLED == 'true'
+    runs-on: ubuntu-latest   # comes with Google Chrome installed
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Download and upload to Google Drive
+        env:
+          SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_FOLDER_ID: ${{ secrets.GOOGLE_FOLDER_ID }}
+          NYT_CROSSWORDS_DAYS: ${{ vars.CROSSWORD_DAYS || 'all' }}
+        run: |
+          key="$RUNNER_TEMP/service-account.json"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s' "$SERVICE_ACCOUNT_JSON" > "$key")
+          python crosswords_download.py \
+            --save_dir "$RUNNER_TEMP/download" \
+            --google_service_account_file "$key" \
+            --google_folder_id "$GOOGLE_FOLDER_ID"
